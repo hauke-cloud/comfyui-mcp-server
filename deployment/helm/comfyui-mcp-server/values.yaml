@@ -21,6 +21,14 @@ config:
   # Seconds a single ComfyUI request may take. Behind llama-swap the first
   # request waits for ComfyUI to cold-start, so keep this generous.
   comfyuiRequestTimeout: 600
+  # Further ComfyUI instances, e.g. one per extra GPU, that take jobs only
+  # while comfyuiUrl is busy. Names appear in job ids (<id>@<name>).
+  comfyuiOverflow: []
+  #  - name: gpu0
+  #    url: http://llama-swap.ai.svc:8080/upstream/comfyui-gpu0
+  # Seconds after which an overflow job nobody polled to completion stops
+  # counting towards its instance's load.
+  backendJobTtl: 3600
   # Seconds a tool call waits for a job before returning its id to poll with
   # get_job. Keep it below your MCP clients' tool-call timeout (often 120s):
   # a client that gives up first never sees the job id.

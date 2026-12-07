@@ -28,8 +28,8 @@ whose arguments are the workflow's parameters; call list_workflows for an
 overview. Workflow tools wait for the result and return the generated files
 (inline images plus download URLs). A long job returns its job_id with status
 pending or running instead: call get_job with that id to keep waiting. To feed
-an output into another workflow's image parameter, pass
-"output:<subfolder>/<filename>" using the values from the result. To use a
+an output into another workflow's image parameter, pass the output's "ref"
+value (e.g. "output:<subfolder>/<filename>") from the result. To use a
 local image file, call create_upload_url, upload the file with the returned
 command and pass the "image" value from its response instead of base64."""
 
@@ -123,8 +123,7 @@ def create_mcp_server(services: Services) -> Server[Any]:
         )
 
     async def queue_status(ctx: ServerRequestContext[Any], args: dict[str, Any]) -> types.CallToolResult:
-        state = await services.client.queue()
-        return _text({"running": state.running, "pending": state.pending})
+        return _text(await runner.queues())
 
     builtins: dict[str, tuple[types.Tool, ToolHandler]] = {
         "list_workflows": (
@@ -190,7 +189,10 @@ def create_mcp_server(services: Services) -> Server[Any]:
         "queue_status": (
             types.Tool(
                 name="queue_status",
-                description="Show the job ids ComfyUI is running and has queued.",
+                description=(
+                    "Show the job ids ComfyUI is running and has queued, with a per-instance summary "
+                    "when there are several ComfyUI instances."
+                ),
                 input_schema=_object({}),
                 annotations=_READ_ONLY,
             ),

@@ -88,6 +88,21 @@ class FakeComfyUI:
         }
 
 
+class FakeComfyUIFarm:
+    """One FakeComfyUI per host, for servers with overflow backends."""
+
+    def __init__(self, hosts: list[str]) -> None:
+        self.instances = {host: FakeComfyUI() for host in hosts}
+
+    def transport(self) -> httpx2.MockTransport:
+        return httpx2.MockTransport(lambda request: self.instances[request.url.host].handle(request))
+
+
+@pytest.fixture
+def make_farm():
+    return FakeComfyUIFarm
+
+
 @pytest.fixture
 def fake_comfyui() -> FakeComfyUI:
     return FakeComfyUI()
