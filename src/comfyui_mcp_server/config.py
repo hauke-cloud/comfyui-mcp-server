@@ -3,8 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# Name of the backend at COMFYUI_URL; overflow backends may not use it.
+DEFAULT_BACKEND = "default"
+_BACKEND_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def parse_overflow(raw: list[str]) -> list[tuple[str, str]]:
+    """Parse COMFYUI_OVERFLOW_URLS entries, each ``name=url``."""
+    entries: list[tuple[str, str]] = []
+    for item in raw:
+        name, sep, url = item.partition("=")
+        name, url = name.strip(), url.strip().rstrip("/")
+        if not sep or not url:
+            raise ValueError(f"overflow backend {item!r} must be given as name=url")
+        if not _BACKEND_NAME.match(name) or name == DEFAULT_BACKEND:
+            raise ValueError(f"invalid overflow backend name {name!r}")
+        if name in (existing for existing, _ in entries):
+            raise ValueError(f"duplicate overflow backend name {name!r}")
+        entries.append((name, url))
+    return entries
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -44,6 +65,12 @@ class Settings:
     # Generous on purpose: behind llama-swap the first request cold-starts
     # ComfyUI, and the proxy holds that request open until it is ready.
     comfyui_request_timeout: float = 600.0
+    # Further ComfyUI instances as (name, url), e.g. one per extra GPU. Jobs
+    # spill over to them only while comfyui_url is busy; see backends.py.
+    comfyui_overflow: list[tuple[str, str]] = field(default_factory=list)
+    # Seconds after which a job sent to an overflow instance stops counting
+    # towards its load even if nobody polled it to completion.
+    backend_job_ttl: float = 3600.0
 
     # Directories scanned for workflow definitions, later ones win on name clash.
     workflows_dirs: list[Path] = field(default_factory=lambda: [Path("/app/workflows")])
@@ -88,6 +115,8 @@ class Settings:
             comfyui_url=os.environ.get("COMFYUI_URL", cls.comfyui_url).rstrip("/"),
             comfyui_api_key=os.environ.get("COMFYUI_API_KEY", ""),
             comfyui_request_timeout=_float("COMFYUI_REQUEST_TIMEOUT", cls.comfyui_request_timeout),
+            comfyui_overflow=parse_overflow(_list("COMFYUI_OVERFLOW_URLS", [])),
+            backend_job_ttl=_float("BACKEND_JOB_TTL", cls.backend_job_ttl),
             workflows_dirs=[Path(d) for d in dirs],
             job_timeout=_float("JOB_TIMEOUT", cls.job_timeout),
             poll_interval=_float("POLL_INTERVAL", cls.poll_interval),

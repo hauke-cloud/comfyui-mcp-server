@@ -17,7 +17,8 @@ from urllib.parse import urlencode
 import anyio
 import httpx2
 
-from .comfyui import VIEW_TYPES, ComfyUIClient, ComfyUIError
+from .backends import Backend, BackendPool
+from .comfyui import VIEW_TYPES, ComfyUIError
 from .config import Settings
 from .workflows import Workflow, WorkflowInputError
 
@@ -40,6 +41,10 @@ class OutputFile:
     subfolder: str
     type: str
     url: str
+    # What to pass as an image parameter to use this file as an input.
+    ref: str = ""
+    # The ComfyUI instance holding the file; None when there is only one.
+    backend: str | None = None
 
     @property
     def mime_type(self) -> str:
@@ -63,6 +68,7 @@ class JobResult:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["outputs"] = [{k: v for k, v in output.items() if v is not None} for output in data["outputs"]]
         return {key: value for key, value in data.items() if value not in (None, [], {})}
 
 
@@ -74,9 +80,9 @@ class _JobInfo:
 
 
 class Runner:
-    def __init__(self, settings: Settings, client: ComfyUIClient):
+    def __init__(self, settings: Settings, backends: BackendPool):
         self.settings = settings
-        self.client = client
+        self.backends = backends
         # Remembers which workflow a job came from so status lookups can
         # filter outputs. Per replica and bounded; losing it only widens output.
         self._jobs: OrderedDict[str, _JobInfo] = OrderedDict()
@@ -99,19 +105,38 @@ class Runner:
     async def _submit(
         self, workflow: Workflow, values: dict[str, Any], overrides: dict[str, Any] | None
     ) -> tuple[str, dict[str, Any]]:
-        for name, value in list(values.items()):
-            if workflow.parameters[name].type == "image":
-                values[name] = await self.resolve_image(name, value)
-        graph = workflow.build(values, overrides)
-        job_id = await self.client.queue_prompt(graph)
+        backend, token = await self.backends.reserve()
+        try:
+            # Resolved against the chosen backend: inputs live in its input directory.
+            for name, value in list(values.items()):
+                if workflow.parameters[name].type == "image":
+                    values[name] = await self.resolve_image(name, value, backend)
+            graph = workflow.build(values, overrides)
+            job_id = await self._queue(backend, token, graph)
+        except BaseException:
+            self.backends.release(backend, token)
+            raise
         self._remember(job_id, _JobInfo(workflow.name, workflow.outputs, values))
         logger.info("queued workflow %s as job %s", workflow.name, job_id)
         return job_id, values
 
     async def submit_graph(self, graph: dict[str, Any], on_progress: ProgressCallback | None = None) -> str:
-        job_id = await self._heartbeat(self.client.queue_prompt(graph), on_progress)
+        job_id = await self._heartbeat(self._submit_graph(graph), on_progress)
         self._remember(job_id, _JobInfo(None, [], None))
         return job_id
+
+    async def _submit_graph(self, graph: dict[str, Any]) -> str:
+        backend, token = await self.backends.reserve()
+        try:
+            return await self._queue(backend, token, graph)
+        except BaseException:
+            self.backends.release(backend, token)
+            raise
+
+    async def _queue(self, backend: Backend, token: str, graph: dict[str, Any]) -> str:
+        prompt_id = await backend.client.queue_prompt(graph)
+        self.backends.assign(backend, token, prompt_id)
+        return backend.job_id(prompt_id)
 
     async def _heartbeat(self, call: Awaitable[T], on_progress: ProgressCallback | None) -> T:
         """Await a submission, reporting progress while ComfyUI keeps us waiting.
@@ -146,9 +171,10 @@ class Runner:
     async def status(self, job_id: str) -> JobResult:
         info = self._jobs.get(job_id, _JobInfo(None, [], None))
         result = JobResult(job_id=job_id, status="unknown", workflow=info.workflow, parameters=info.parameters)
-        entry = await self.client.history(job_id)
+        backend, prompt_id = self.backends.parse_job_id(job_id)
+        entry = await backend.client.history(prompt_id)
         if entry is None:
-            position = (await self.client.queue()).position(job_id)
+            position = (await backend.client.queue()).position(prompt_id)
             if position is not None:
                 result.status = "running" if position == 0 else "pending"
                 result.queue_position = position
@@ -169,7 +195,8 @@ class Runner:
             } or {"message": "ComfyUI reported an error"}
         else:
             result.status = "completed"
-        result.outputs, result.texts = self._collect_outputs(entry.get("outputs") or {}, info.output_nodes)
+        self.backends.release(backend, prompt_id)
+        result.outputs, result.texts = self._collect_outputs(backend, entry.get("outputs") or {}, info.output_nodes)
         return result
 
     async def wait(self, job_id: str, max_wait: float, on_progress: ProgressCallback | None = None) -> JobResult:
@@ -184,6 +211,8 @@ class Runner:
             if missing >= LOST_AFTER_POLLS:
                 result.status = "failed"
                 result.error = {"message": "job disappeared from ComfyUI's queue and history (ComfyUI restarted?)"}
+                backend, prompt_id = self.backends.parse_job_id(job_id)
+                self.backends.release(backend, prompt_id)
                 return result
             elapsed = time.monotonic() - started
             if elapsed >= max_wait:
@@ -197,9 +226,33 @@ class Runner:
             await anyio.sleep(self.settings.poll_interval)
 
     async def cancel(self, job_id: str) -> None:
-        await self.client.cancel(job_id)
+        backend, prompt_id = self.backends.parse_job_id(job_id)
+        await backend.client.cancel(prompt_id)
 
-    def _collect_outputs(self, outputs: dict[str, Any], output_nodes: list[str]) -> tuple[list[OutputFile], list[str]]:
+    async def queues(self) -> dict[str, Any]:
+        """Running and pending job ids over the backends that may hold any.
+
+        Overflow backends this replica has nothing outstanding on are left
+        alone: behind llama-swap asking them would start them.
+        """
+        running: list[str] = []
+        pending: list[str] = []
+        per_backend: dict[str, Any] = {}
+        for backend in self.backends.busy():
+            state = await backend.client.queue()
+            running += [backend.job_id(p) for p in state.running]
+            pending += [backend.job_id(p) for p in state.pending]
+            per_backend[backend.name] = {"running": len(state.running), "pending": len(state.pending)}
+        data: dict[str, Any] = {"running": running, "pending": pending}
+        if self.backends.multiple:
+            for backend in self.backends.backends:
+                per_backend.setdefault(backend.name, "idle")
+            data["backends"] = per_backend
+        return data
+
+    def _collect_outputs(
+        self, backend: Backend, outputs: dict[str, Any], output_nodes: list[str]
+    ) -> tuple[list[OutputFile], list[str]]:
         files: list[OutputFile] = []
         texts: list[str] = []
         for node_id, node_output in outputs.items():
@@ -210,7 +263,7 @@ class Runner:
                     continue
                 for item in items:
                     if isinstance(item, dict) and "filename" in item:
-                        files.append(self._output_file(node_id, kind, item))
+                        files.append(self._output_file(backend, node_id, kind, item))
                     elif isinstance(item, str) and kind in ("text", "string"):
                         texts.append(item)
         # Preview nodes write to temp; only fall back to those when nothing was saved.
@@ -218,12 +271,17 @@ class Runner:
             files = [f for f in files if f.type != "temp"]
         return files, texts
 
-    def _output_file(self, node_id: str, kind: str, item: dict[str, Any]) -> OutputFile:
+    def _output_file(self, backend: Backend, node_id: str, kind: str, item: dict[str, Any]) -> OutputFile:
         filename = item["filename"]
         subfolder = item.get("subfolder", "")
         type_ = item.get("type", "output")
-        query = urlencode({"filename": filename, "subfolder": subfolder, "type": type_})
-        return OutputFile(node_id, kind, filename, subfolder, type_, f"{self.settings.public_url}/api/view?{query}")
+        params = {"filename": filename, "subfolder": subfolder, "type": type_}
+        if not backend.default:
+            params["backend"] = backend.name
+        url = f"{self.settings.public_url}/api/view?{urlencode(params)}"
+        ref = f"{backend.ref_type(type_)}:{subfolder + '/' if subfolder else ''}{filename}"
+        name = backend.name if self.backends.multiple else None
+        return OutputFile(node_id, kind, filename, subfolder, type_, url, ref, name)
 
     async def inline_images(self, outputs: list[OutputFile]) -> list[tuple[bytes, str]]:
         """Download image outputs until the configured byte budget is spent."""
@@ -234,27 +292,37 @@ class Runner:
         for output in outputs:
             if not output.mime_type.startswith("image/"):
                 continue
-            response = await self.client.view(output.filename, output.subfolder, output.type)
+            client = self.backends.get(output.backend).client
+            response = await client.view(output.filename, output.subfolder, output.type)
             if len(response.content) > budget:
                 continue
             budget -= len(response.content)
             images.append((response.content, response.headers.get("content-type", output.mime_type)))
         return images
 
-    async def resolve_image(self, name: str, value: str) -> str:
-        """Turn an image parameter into a filename in ComfyUI's input directory."""
+    async def resolve_image(self, name: str, value: str, backend: Backend | None = None) -> str:
+        """Turn an image parameter into a filename in the input directory of ``backend``.
+
+        References name the backend holding the file (``output@gpu0:...``,
+        bare for the default one); a file on another backend is copied over.
+        """
+        target = backend or self.backends.default
         prefix, sep, rest = value.partition(":")
-        if sep and prefix == "input":
-            return rest
-        if sep and prefix in VIEW_TYPES:
+        type_, _, source_name = prefix.partition("@")
+        if sep and type_ in VIEW_TYPES:
+            source = self.backends.by_name.get(source_name) if source_name else self.backends.default
+            if source is None:
+                raise WorkflowInputError([f"{name}: unknown ComfyUI backend {source_name!r} in {prefix!r}"])
+            if type_ == "input" and source is target:
+                return rest
             subfolder, _, filename = rest.rpartition("/")
-            data = (await self.client.view(filename, subfolder, prefix)).content
-            return await self.client.upload(data, _upload_name(filename))
+            data = (await source.client.view(filename, subfolder, type_)).content
+            return await target.client.upload(data, _upload_name(filename))
         if value.startswith(("http://", "https://")):
             if not self.settings.allow_url_inputs:
                 raise WorkflowInputError([f"{name}: URL inputs are disabled on this server (ALLOW_URL_INPUTS)"])
             data, mime = await _download(value)
-            return await self.client.upload(data, _upload_name(value.split("?")[0], mime))
+            return await target.client.upload(data, _upload_name(value.split("?")[0], mime))
         mime = None
         if value.startswith("data:"):
             header, _, value = value.partition(",")
@@ -264,7 +332,7 @@ class Runner:
         except (binascii.Error, ValueError) as exc:
             problem = f"{name}: not valid base64, a data: URI, a URL or an input:/output: reference"
             raise WorkflowInputError([problem]) from exc
-        return await self.client.upload(data, _upload_name("", mime))
+        return await target.client.upload(data, _upload_name("", mime))
 
 
 def _upload_name(original: str, mime: str | None = None) -> str:

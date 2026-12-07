@@ -79,7 +79,8 @@ outputs: [Save Image]       # only return these nodes' files (default: all)
 |---|---|
 | `input:<filename>` | a file already in ComfyUI's input directory, e.g. from an upload (below) |
 | `iVBORw0…` / `data:image/png;base64,…` | inline image |
-| `output:<subfolder>/<filename>` | reuse a previous job's output (chain workflows) |
+| `output:<subfolder>/<filename>` | reuse a previous job's output (chain workflows); each output's `ref` field holds this value |
+| `output@<backend>:<subfolder>/<filename>` | the same, for an output of an [overflow backend](#several-gpus) |
 | `https://…` | fetched by the server, only with `ALLOW_URL_INPUTS=true` |
 
 ### Uploading local images
@@ -112,7 +113,7 @@ The image ships two examples, [`txt2img`](workflows/txt2img.yaml) and
 | `run_workflow` | run by name, with `parameters`, `overrides` and `wait` |
 | `get_job` | status and outputs of a job, waiting by default |
 | `cancel_job` | drop a queued job or interrupt a running one |
-| `queue_status` | what ComfyUI is running and has queued |
+| `queue_status` | what ComfyUI is running and has queued (per instance with overflow backends) |
 | `create_upload_url` | a signed URL for uploading a local image file |
 | `run_raw_workflow` | arbitrary API-format graph, only with `ENABLE_RAW_WORKFLOWS=true` |
 
@@ -141,7 +142,7 @@ claude mcp add --transport http comfyui https://comfyui-mcp.example.com/mcp \
 | `GET` | `/api/jobs/{id}` | job status and outputs; `?wait=true` blocks until done |
 | `DELETE` | `/api/jobs/{id}` | cancel |
 | `GET` | `/api/queue` | ComfyUI queue |
-| `GET` | `/api/view?filename=&subfolder=&type=` | download an output file |
+| `GET` | `/api/view?filename=&subfolder=&type=&backend=` | download an output file; `backend` only for overflow backends |
 | `POST`/`PUT` | `/api/uploads` | raw image body; returns `{"image": "input:…"}` |
 | `POST`/`PUT` | `/uploads/{token}` | same, authenticated by a `create_upload_url` token |
 | `GET` | `/healthz`, `/readyz` | probes (unauthenticated, never call ComfyUI) |
@@ -162,6 +163,8 @@ parameters, `4xx`/`502` rejected by or unable to reach ComfyUI.
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI base URL; a path prefix is fine |
 | `COMFYUI_API_KEY` | | sent as `Authorization: Bearer` to ComfyUI or its proxy |
 | `COMFYUI_REQUEST_TIMEOUT` | `600` | seconds per ComfyUI request (cold starts behind llama-swap) |
+| `COMFYUI_OVERFLOW_URLS` | | comma-separated `name=url` ComfyUI instances that take jobs while `COMFYUI_URL` is busy, see [Several GPUs](#several-gpus) |
+| `BACKEND_JOB_TTL` | `3600` | seconds after which an overflow job nobody polled stops counting towards its instance's load |
 | `WORKFLOWS_DIR` | `/app/workflows` | `:`-separated directories; later ones win on name clash |
 | `JOB_TIMEOUT` | `110` | seconds a call waits, cold start included, before returning the job id; keep it below your MCP clients' tool timeout |
 | `POLL_INTERVAL` | `1` | seconds between status polls |
@@ -188,6 +191,30 @@ Point `COMFYUI_URL` at llama-swap's proxy path, e.g.
 which evicts the resident LLM. Probes never call ComfyUI, so they don't
 trigger swaps. If llama-swap swaps ComfyUI out while a job runs, the job is
 reported as `failed` ("job disappeared") and doesn't hang until the timeout.
+
+### Several GPUs
+
+ComfyUI runs one prompt at a time on one GPU, so a long queue only uses more
+GPUs when each runs its own ComfyUI. List the extra instances in
+`COMFYUI_OVERFLOW_URLS`, e.g.
+`gpu0=http://llama-swap:8080/upstream/comfyui-gpu0,gpu1=http://llama-swap:8080/upstream/comfyui-gpu1`.
+
+- A job goes to `COMFYUI_URL` (the default backend) unless that is busy, and
+  otherwise to the instance with the fewest outstanding jobs, ties going to
+  the one listed first. The default backend's load is its real queue; the
+  overflow instances are never asked for theirs, since behind llama-swap that
+  alone would start them. Their load is what this replica sent them and has
+  not seen finish, so dispatch assumes a single replica.
+- Job ids and file references name the instance that holds them:
+  `<prompt_id>@gpu0`, `output@gpu0:mcp/x.png`, `/api/view?…&backend=gpu0`.
+  The default backend keeps the bare forms, so nothing changes for clients
+  of a single-instance setup.
+- Uploads go to the default backend. A job on another instance gets its
+  inputs copied over through ComfyUI's own `/view` and `/upload/image`, so
+  the instances need not share an input directory.
+- Each instance needs its own output and temp directory, and ComfyUI 0.4x
+  locks its database per process (`--user-directory` or `--database-url`).
+  Models and custom nodes can be shared.
 
 ## Deployment
 

@@ -52,6 +52,12 @@ spec:
               value: {{ required "config.comfyuiUrl is required" .Values.config.comfyuiUrl | quote }}
             - name: COMFYUI_REQUEST_TIMEOUT
               value: {{ .Values.config.comfyuiRequestTimeout | quote }}
+            {{- with .Values.config.comfyuiOverflow }}
+            - name: COMFYUI_OVERFLOW_URLS
+              value: {{ include "comfyui-mcp-server.overflowUrls" $ | quote }}
+            - name: BACKEND_JOB_TTL
+              value: {{ $.Values.config.backendJobTtl | quote }}
+            {{- end }}
             - name: WORKFLOWS_DIR
               value: {{ include "comfyui-mcp-server.workflowsDirs" . | quote }}
             - name: JOB_TIMEOUT

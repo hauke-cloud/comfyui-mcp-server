@@ -139,3 +139,16 @@ targetRefs entry pointing Envoy Gateway policies at this chart's HTTPRoute.
   kind: HTTPRoute
   name: {{ include "comfyui-mcp-server.fullname" . }}
 {{- end }}
+
+{{/*
+COMFYUI_OVERFLOW_URLS from config.comfyuiOverflow: comma-separated name=url.
+*/}}
+{{- define "comfyui-mcp-server.overflowUrls" -}}
+{{- $entries := list -}}
+{{- range .Values.config.comfyuiOverflow -}}
+{{- $name := required "config.comfyuiOverflow entries need a name" .name -}}
+{{- $url := required "config.comfyuiOverflow entries need a url" .url -}}
+{{- $entries = append $entries (printf "%s=%s" $name $url) -}}
+{{- end -}}
+{{- join "," $entries -}}
+{{- end }}

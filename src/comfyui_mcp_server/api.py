@@ -105,19 +105,17 @@ def create_routes(services: Services) -> list[Route]:
 
     async def queue(request: Request) -> Response:
         try:
-            state = await services.client.queue()
+            return JSONResponse(await runner.queues())
         except ComfyUIError as exc:
             return _comfyui_error(exc)
-        return JSONResponse({"running": state.running, "pending": state.pending})
 
     async def view(request: Request) -> Response:
         params = request.query_params
         if "filename" not in params:
             return JSONResponse({"error": "filename is required"}, status_code=400)
         try:
-            upstream = await services.client.view(
-                params["filename"], params.get("subfolder", ""), params.get("type", "output")
-            )
+            client = services.backends.get(params.get("backend")).client
+            upstream = await client.view(params["filename"], params.get("subfolder", ""), params.get("type", "output"))
         except ComfyUIError as exc:
             return _comfyui_error(exc)
         headers = {
@@ -144,6 +142,7 @@ def create_routes(services: Services) -> list[Route]:
         if suffix is None:
             return JSONResponse({"error": "not a PNG, JPEG, WebP, GIF, BMP or TIFF image"}, status_code=415)
         try:
+            # Always the default backend; workflows on others copy the file over.
             name = await services.client.upload(data, f"{stem}{suffix}")
         except ComfyUIError as exc:
             return _comfyui_error(exc)
