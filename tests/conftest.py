@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import uuid
@@ -88,6 +89,14 @@ class FakeComfyUI:
         }
 
 
+class _YieldingTransport(httpx2.MockTransport):
+    """Gives other tasks a turn on every request, as real network I/O does."""
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(0)
+        return await super().handle_async_request(request)
+
+
 class FakeComfyUIFarm:
     """One FakeComfyUI per host, for servers with overflow backends."""
 
@@ -95,7 +104,7 @@ class FakeComfyUIFarm:
         self.instances = {host: FakeComfyUI() for host in hosts}
 
     def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(lambda request: self.instances[request.url.host].handle(request))
+        return _YieldingTransport(lambda request: self.instances[request.url.host].handle(request))
 
 
 @pytest.fixture

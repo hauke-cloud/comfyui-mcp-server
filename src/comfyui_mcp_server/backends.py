@@ -92,17 +92,23 @@ class BackendPool:
         there or it is busy and therefore running. The others are never asked:
         behind llama-swap that request alone would start an idle instance. Their
         load is what this replica sent them. Ties go to the earlier backend.
+
+        All loads are counted after the queue request and then reserved with
+        no await in between. Otherwise concurrent calls would decide on counts
+        taken before each other's reservations and pile onto one backend.
         """
-        loads = [self.load(backend) for backend in self.backends]
+        queued: int | None = None
         if self.multiple:
             try:
                 state = await self.default.client.queue()
-                # Submissions still on their way count too; finished jobs
-                # nobody polled do not, unlike in the local count.
-                in_flight = sum(key.startswith(_RESERVATION) for key in self.default.outstanding)
-                loads[0] = len(state.running) + len(state.pending) + in_flight
+                queued = len(state.running) + len(state.pending)
             except ComfyUIError as exc:
                 logger.warning("could not read the default backend's queue, using local counts: %s", exc)
+        loads = [self.load(backend) for backend in self.backends]
+        if queued is not None:
+            # Submissions still on their way count too; finished jobs nobody
+            # polled do not, unlike in the local count.
+            loads[0] = queued + sum(key.startswith(_RESERVATION) for key in self.default.outstanding)
         backend = self.backends[loads.index(min(loads))]
         token = f"{_RESERVATION}{uuid.uuid4().hex}"
         backend.outstanding[token] = time.monotonic()

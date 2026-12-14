@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 
@@ -66,6 +67,16 @@ async def test_queue_spreads_over_backends(services, farm) -> None:
         "gpu0": {"running": 1, "pending": 0},
         "gpu1": {"running": 1, "pending": 0},
     }
+    await services.aclose()
+
+
+async def test_concurrent_submissions_spread_over_backends(services, farm) -> None:
+    # Agents start a batch with parallel tool calls, so reservations race
+    # while each one waits for the default backend's queue.
+    workflow = services.registry.get("txt2img")
+    results = await asyncio.gather(*(services.runner.submit(workflow, {"prompt": f"p{i}"}) for i in range(3)))
+    backends = sorted(job_id.partition("@")[2] or "default" for job_id, _ in results)
+    assert backends == ["default", "gpu0", "gpu1"]
     await services.aclose()
 
 
