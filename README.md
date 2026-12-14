@@ -108,7 +108,7 @@ The image ships two examples, [`txt2img`](workflows/txt2img.yaml) and
 
 | Tool | |
 |---|---|
-| `<workflow name>` | one per workflow; waits for the result and returns images + URLs |
+| `<workflow name>` | one per workflow; waits for the result and returns images + URLs, or only the job id with `wait: false` |
 | `list_workflows` | names, descriptions and parameter schemas |
 | `run_workflow` | run by name, with `parameters`, `overrides` and `wait` |
 | `get_job` | status and outputs of a job, waiting by default |
@@ -121,6 +121,13 @@ A tool call waits up to `JOB_TIMEOUT` and sends progress notifications while
 the job is queued or running. If the job is still going after that, the call
 returns its `job_id` with status `pending` or `running`, and `get_job` picks it
 up again.
+
+A call that waits blocks the agent, so a batch submitted one call at a time
+runs one job at a time, even with overflow backends. With several backends,
+the server's instructions tell agents to start independent jobs together:
+either as parallel tool calls, or with `wait: false` on each call followed by
+`get_job` for each returned `job_id`. A workflow that defines its own `wait`
+parameter keeps it, and its tool always waits.
 
 A ComfyUI cold start (e.g. llama-swap loading it on the first call) holds the
 submission open. The call keeps sending progress notifications meanwhile, and

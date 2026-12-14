@@ -5,9 +5,11 @@ from dataclasses import replace
 
 import httpx2
 import pytest
+from mcp import Client
 
 from comfyui_mcp_server.app import create_app
 from comfyui_mcp_server.config import Settings, parse_overflow
+from comfyui_mcp_server.mcp_server import create_mcp_server
 from comfyui_mcp_server.services import Services
 
 
@@ -115,6 +117,31 @@ async def test_image_references_are_copied_between_backends(services, farm) -> N
     assert dict(view.url.params) == {"filename": "photo.jpg", "subfolder": "", "type": "input"}
     assert values["image"] in gpu0.uploads
     await services.aclose()
+
+
+async def test_mcp_workflow_tools_can_start_jobs_without_waiting(services, farm) -> None:
+    # An agent that waits on each call runs a batch on one GPU; wait=false
+    # lets it start the whole batch first so the overflow backends share it.
+    async with Client(create_mcp_server(services)) as client:
+        assert "3 ComfyUI instances in parallel" in (client.instructions or "")
+        tool = next(t for t in (await client.list_tools()).tools if t.name == "img2img")
+        assert tool.input_schema["properties"]["wait"]["default"] is True
+        assert "wait" not in tool.input_schema["required"]
+
+        ids = []
+        for i in range(3):
+            result = await client.call_tool("img2img", {"image": "input:photo.jpg", "prompt": f"p{i}", "wait": False})
+            assert not result.is_error
+            assert result.structured_content["status"] in ("pending", "running")
+            assert "wait" not in result.structured_content["parameters"]
+            ids.append(result.structured_content["job_id"])
+    assert "@" not in ids[0] and ids[1].endswith("@gpu0") and ids[2].endswith("@gpu1")
+    await services.aclose()
+
+
+async def test_single_backend_instructions_do_not_mention_parallelism(make_services) -> None:
+    async with Client(create_mcp_server(make_services())) as client:
+        assert "in parallel" not in (client.instructions or "")
 
 
 async def test_failed_submission_frees_the_slot(services, farm) -> None:

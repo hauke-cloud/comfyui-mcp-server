@@ -33,10 +33,26 @@ value (e.g. "output:<subfolder>/<filename>") from the result. To use a
 local image file, call create_upload_url, upload the file with the returned
 command and pass the "image" value from its response instead of base64."""
 
+# Appended when there are overflow backends: a waiting tool call blocks the
+# agent, so without this hint it runs a batch one job at a time on one GPU.
+PARALLEL_INSTRUCTIONS = """\
+This server runs jobs on {count} ComfyUI instances in parallel. For several
+independent jobs, start them all before waiting on any: make the calls in
+parallel, or pass wait=false to each workflow tool and then call get_job for
+every returned job_id. Calls made one after another run one at a time."""
+
 _JOB_ID = {"type": "string", "description": "Job id returned by a workflow tool"}
 _WAIT = {
     "type": "boolean",
     "description": "Wait for the job to finish (up to the server's job timeout)",
+    "default": True,
+}
+_WAIT_WORKFLOW = {
+    "type": "boolean",
+    "description": (
+        "Wait for the result (default). false returns the job_id right away, so several jobs can be "
+        "started before collecting their results with get_job."
+    ),
     "default": True,
 }
 _READ_ONLY = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -56,6 +72,10 @@ def _text(data: Any, *, is_error: bool = False) -> types.CallToolResult:
 
 def create_mcp_server(services: Services) -> Server[Any]:
     settings, registry, runner = services.settings, services.registry, services.runner
+    instructions = INSTRUCTIONS
+    if services.backends.multiple:
+        count = len(services.backends.backends)
+        instructions += "\n\n" + PARALLEL_INSTRUCTIONS.format(count=count)
 
     async def job_result(
         ctx: ServerRequestContext[Any], result: JobResult, wait: bool, started: float | None = None
@@ -220,11 +240,14 @@ def create_mcp_server(services: Services) -> Server[Any]:
                 logger.warning("workflow %s shadows a built-in tool; use run_workflow for it", workflow.name)
                 continue
             description = workflow.description or f"Run the ComfyUI workflow {workflow.name}."
+            schema = workflow.input_schema()
+            if "wait" not in workflow.parameters:
+                schema["properties"]["wait"] = _WAIT_WORKFLOW
             tools[workflow.name] = types.Tool(
                 name=workflow.name,
                 title=workflow.title or None,
                 description=description,
-                input_schema=workflow.input_schema(),
+                input_schema=schema,
                 annotations=_GENERATES,
             )
         return tools
@@ -242,9 +265,13 @@ def create_mcp_server(services: Services) -> Server[Any]:
             workflow = registry.get(params.name)
             if workflow is None:
                 raise MCPError(types.INVALID_PARAMS, f"unknown tool {params.name!r}")
+            wait = True
+            if "wait" not in workflow.parameters:
+                args = dict(args)
+                wait = args.pop("wait", True) is not False
             started = time.monotonic()
             job_id, values = await runner.submit(workflow, args, on_progress=_progress(ctx))
-            return await job_result(ctx, _queued(job_id, workflow.name, values), True, started)
+            return await job_result(ctx, _queued(job_id, workflow.name, values), wait, started)
         except WorkflowInputError as exc:
             return _text({"error": "invalid parameters", "problems": exc.problems}, is_error=True)
         except ComfyUIError as exc:
@@ -263,7 +290,7 @@ def create_mcp_server(services: Services) -> Server[Any]:
         "comfyui-mcp-server",
         version=__version__,
         title="ComfyUI workflows",
-        instructions=INSTRUCTIONS,
+        instructions=instructions,
         lifespan=lifespan,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
